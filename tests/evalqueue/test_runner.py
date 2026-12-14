@@ -579,6 +579,21 @@ def test_backends_start_only_for_the_lanes_the_submission_uses(setup) -> None:
     assert _env_value(spawn.commands["submission"], "CAPX_MAX_LANES") == "3"
 
 
+def test_local_backends_keep_compile_caches_in_their_private_tmp(setup) -> None:
+    """The backend entrypoint defaults the torch, Triton and CUDA caches to /cache,
+    which a local SIF does not have; there torch fails at import on a read-only path."""
+    config, store, job, monkeypatch = setup
+    spawn = FakeSpawn(lanes={"robosuite": 1})
+    monkeypatch.setattr(runner_module, "_spawn", spawn)
+    EvalRunner(config, store).run(job, "run1")
+
+    backend = spawn.commands["env-robosuite-0"]
+    for key in ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR", "CUDA_CACHE_PATH"):
+        inside = _env_value(backend, key)
+        assert inside.startswith("/tmp/")
+        assert _host_path(backend, inside).is_relative_to(store.root)
+
+
 def test_a_simulator_needs_a_backend_configured(setup) -> None:
     config, store, job, monkeypatch = setup
     config.simulators = {}

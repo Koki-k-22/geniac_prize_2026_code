@@ -1175,6 +1175,11 @@ class _Backends:
             "CAPX_SIMULATOR": simulator,
             "CAPX_BACKEND_UNIX": f"{CONTAINER_SOCKET_DIR}/be/{simulator}-{lane}.sock",
             "CAPX_TASKPACK": f"taskpacks/{self._layout.taskpack.name}",
+            # serve_env_backend.py defaults these to /cache, which only the remote
+            # Docker backend mounts; in a local SIF the writable place is its own /tmp.
+            "TORCHINDUCTOR_CACHE_DIR": "/tmp/torch_inductor",
+            "TRITON_CACHE_DIR": "/tmp/triton",
+            "CUDA_CACHE_PATH": "/tmp/cuda",
         }
         return self._layout.spawn_organizer(
             f"env-{simulator}-{lane}",
