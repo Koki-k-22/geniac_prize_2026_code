@@ -1918,6 +1918,58 @@ def test_a_local_backend_that_never_creates_its_socket_is_retired(setup, tmp_pat
         backends.close()
 
 
+def test_a_backend_the_gateway_asks_to_stop_is_retired_and_can_start_again(setup, tmp_path) -> None:
+    config, _, _, monkeypatch = setup
+    root = tmp_path / "sockets"
+    (root / "be").mkdir(parents=True)
+    layout = runner_module._Layout(tmp_path, [], root, tmp_path)
+    backends = runner_module._Backends(config, layout, ["robosuite"], {})
+    starts: list[FakePopen] = []
+    sock = root / "be" / "robosuite-0.sock"
+
+    def start_local(simulator, lane):
+        starts.append(FakePopen())
+        sock.touch()
+        return runner_module._Proc(name=f"env-{simulator}-{lane}", popen=starts[-1], log=tmp_path / "log")
+
+    monkeypatch.setattr(backends, "_start_local", start_local)
+    want = sock.with_name(sock.name + ".want")
+    stop = sock.with_name(sock.name + ".stop")
+    try:
+        want.touch()
+        backends.poll()
+        _eventually(lambda: len(backends._procs) == 1 and sock.exists())
+
+        stop.touch()
+        backends.poll()
+        _eventually(lambda: not backends._procs and not sock.exists() and not stop.exists())
+        assert signal.SIGTERM in starts[0].signals
+        assert not want.exists()
+
+        want.touch()
+        backends.poll()
+        _eventually(lambda: len(starts) == 2 and sock.exists())
+    finally:
+        backends.close()
+
+
+def test_the_gateway_is_told_to_stop_idle_local_backends_only_when_configured(setup) -> None:
+    config, store, job, monkeypatch = setup
+    spawn = FakeSpawn(lanes={"robosuite": 1})
+    monkeypatch.setattr(runner_module, "_spawn", spawn)
+    EvalRunner(config, store).run(job, "run1")
+    with pytest.raises(AssertionError):
+        _env_value(spawn.commands["gateway"], "CAPX_BACKEND_IDLE_STOP_S")
+
+    config.limits.backend_idle_stop_s = 300.0
+    spawn = FakeSpawn(lanes={"robosuite": 1})
+    monkeypatch.setattr(runner_module, "_spawn", spawn)
+    EvalRunner(config, store).run(job, "run2")
+    gateway = spawn.commands["gateway"]
+    assert _env_value(gateway, "CAPX_BACKEND_IDLE_STOP_S") == "300.0"
+    assert _env_value(gateway, "CAPX_BACKEND_IDLE_STOP_SIMS") == "robosuite"
+
+
 def test_closing_does_not_wait_out_a_backend_start(setup, tmp_path) -> None:
     """A start waits up to backend_startup_s for the socket; the end of the subset
     must not wait with it."""

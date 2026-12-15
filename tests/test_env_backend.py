@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import socket
 import threading
+from pathlib import Path
 import time
 
 import numpy as np
@@ -282,6 +283,95 @@ def test_an_on_demand_backend_is_asked_for_before_the_first_connection(tmp_path)
         for server in started:
             server.close()
     assert started
+
+
+class _BackendRunner:
+    """Stands in for the queue: starts a backend on <socket>.want, stops it on <socket>.stop."""
+
+    def __init__(self, sock: Path) -> None:
+        self.sock = sock
+        self.starts = 0
+        self.stops = 0
+        self._server: EnvBackendServer | None = None
+        self._done = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        want = self.sock.with_name(self.sock.name + ".want")
+        stop = self.sock.with_name(self.sock.name + ".stop")
+        while not self._done.is_set():
+            if want.exists() and self._server is None:
+                want.unlink()
+                self._server = EnvBackendServer(FakeFactory(), str(self.sock)).start_background()
+                self.starts += 1
+            if stop.exists() and self._server is not None:
+                self._server.close()
+                self._server = None
+                stop.unlink()
+                self.stops += 1
+            time.sleep(0.01)
+
+    def close(self) -> None:
+        self._done.set()
+        self._thread.join(timeout=5)
+        if self._server is not None:
+            self._server.close()
+
+
+def _idle_factory(sock: Path, idle_stop_s: dict[str, float]) -> RemoteEnvFactory:
+    return RemoteEnvFactory(
+        {"robosuite": [BackendAddress(str(sock))]},
+        on_demand=True,
+        start_timeout_s=10,
+        idle_stop_s=idle_stop_s,
+    )
+
+
+def test_an_idle_on_demand_backend_is_stopped_and_asked_for_again(tmp_path) -> None:
+    """A submission that moves on from a simulator would otherwise keep every one of its
+    backends in memory until the end of the run."""
+    sock = tmp_path / "robosuite-0.sock"
+    runner = _BackendRunner(sock)
+    try:
+        factory = _idle_factory(sock, {"robosuite": 0.2})
+        factory.build(make_tasks()["t"]).close()
+        deadline = time.monotonic() + 5
+        while runner.stops == 0:
+            assert time.monotonic() < deadline, "the idle backend was never stopped"
+            time.sleep(0.01)
+        assert not sock.exists()
+
+        factory.build(make_tasks()["t"]).close()
+        assert runner.starts == 2
+    finally:
+        runner.close()
+
+
+def test_a_backend_in_use_is_not_stopped_however_long_it_runs(tmp_path) -> None:
+    sock = tmp_path / "robosuite-0.sock"
+    runner = _BackendRunner(sock)
+    try:
+        factory = _idle_factory(sock, {"robosuite": 0.05})
+        env = factory.build(make_tasks()["t"])
+        time.sleep(0.5)
+        assert runner.stops == 0
+        env.close()
+    finally:
+        runner.close()
+
+
+def test_a_simulator_without_idle_stop_keeps_its_backends(tmp_path) -> None:
+    sock = tmp_path / "robosuite-0.sock"
+    runner = _BackendRunner(sock)
+    try:
+        factory = _idle_factory(sock, {"behavior": 0.05})
+        factory.build(make_tasks()["t"]).close()
+        time.sleep(0.5)
+        assert runner.stops == 0
+        assert sock.exists()
+    finally:
+        runner.close()
 
 
 class CrashFirstResetFactory(FakeFactory):
