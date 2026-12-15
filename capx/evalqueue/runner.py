@@ -799,6 +799,10 @@ class EvalRunner:
             "CAPX_BACKENDS_ON_DEMAND": "1",
             "CAPX_BACKEND_START_TIMEOUT_S": str(config.limits.backend_startup_s),
         }
+        idle_stop = [s for s in simulators if config.simulators[s].remote is None]
+        if config.limits.backend_idle_stop_s is not None and idle_stop:
+            env["CAPX_BACKEND_IDLE_STOP_S"] = str(config.limits.backend_idle_stop_s)
+            env["CAPX_BACKEND_IDLE_STOP_SIMS"] = ",".join(idle_stop)
         binds = [f"{run_dir}:{run_dir}"]
         if config.recordings.enabled:
             videos = recordings_dir(self._store, run_dir.name, layout.subset_dir.name)
@@ -1107,6 +1111,16 @@ class _Backends:
         for name, (generation, procs) in dead.items():
             _logger.warning("the %s backend exited; it starts again when next needed", name)
             self._pool.submit(self._retire, name, procs, generation)
+        for stop in sorted(self._backend_dir.glob("*.sock.stop")):
+            name = stop.name.removesuffix(".sock.stop")
+            with self._lock:
+                procs = self._running.pop(name, None)
+                generation = self._generation.get(name, 0)
+            if procs is None:
+                stop.unlink(missing_ok=True)  # not running: nothing to stop
+                continue
+            _logger.info("stopping the idle %s backend; it starts again when next needed", name)
+            self._pool.submit(self._retire, name, procs, generation)
 
     def close(self) -> None:
         """Stop every backend, then wait for the threads that start them: a start
@@ -1143,6 +1157,7 @@ class _Backends:
             sock = self._backend_dir / f"{name}.sock"
             sock.unlink(missing_ok=True)
             sock.with_name(sock.name + ".want").unlink(missing_ok=True)
+            sock.with_name(sock.name + ".stop").unlink(missing_ok=True)
             self._requested.discard(name)
 
     def _start(self, simulator: str, lane: int, generation: int) -> None:

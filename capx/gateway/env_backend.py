@@ -299,6 +299,11 @@ class RemoteEnvFactory:
     ``on_demand`` is for backends that are not running yet: before the first
     connection to an AF_UNIX backend whose socket does not exist, it creates
     ``<socket>.want`` next to it, and whoever runs the backends starts that one.
+
+    ``idle_stop_s`` maps a simulator to how long one of its on-demand backends may sit
+    unleased before the factory asks for it to be stopped: it leases the backend so no
+    build can take it, creates ``<socket>.stop``, and gives it back once whoever runs
+    the backends has removed the socket. A later build asks for it again as usual.
     """
 
     supports_parallel = True
@@ -311,6 +316,7 @@ class RemoteEnvFactory:
         call_timeout_s: float = BACKEND_CALL_TIMEOUT_S,
         lease_timeout_s: float = LEASE_TIMEOUT_S,
         on_demand: bool = False,
+        idle_stop_s: dict[str, float] | None = None,
     ) -> None:
         self._routes = {sim: list(pool) for sim, pool in routes.items()}
         self._start_timeout_s = start_timeout_s
@@ -319,6 +325,10 @@ class RemoteEnvFactory:
         self._on_demand = on_demand
         self._leased: set[tuple[str, BackendAddress]] = set()
         self._freed = threading.Condition()
+        self._idle_stop_s = dict(idle_stop_s or {}) if on_demand else {}
+        self._free_since: dict[tuple[str, BackendAddress], float] = {}
+        if self._idle_stop_s:
+            threading.Thread(target=self._stop_idle_forever, name="idle-stop", daemon=True).start()
 
     def build(self, spec: TaskSpec) -> RemoteLowLevelEnv:
         sim = spec.simulator
@@ -351,12 +361,50 @@ class RemoteEnvFactory:
                     f"every {sim!r} backend stayed leased for {self._lease_timeout_s:.0f} s"
                 )
             self._leased.add((sim, address))
+            self._free_since.pop((sim, address), None)
             return address
 
     def _release(self, sim: str, address: BackendAddress) -> None:
         with self._freed:
             self._leased.discard((sim, address))
+            if sim in self._idle_stop_s:
+                self._free_since[(sim, address)] = time.monotonic()
             self._freed.notify_all()
+
+    def _stop_idle_forever(self) -> None:
+        interval = min(30.0, max(0.05, min(self._idle_stop_s.values()) / 10))
+        while True:
+            time.sleep(interval)
+            try:
+                self.stop_idle()
+            except Exception:  # the next round tries again
+                _logger.exception("stopping idle backends failed")
+
+    def stop_idle(self) -> None:
+        """Ask for every backend idle past its simulator's ``idle_stop_s`` to be stopped,
+        and wait for each to go."""
+        now = time.monotonic()
+        with self._freed:
+            idle = [
+                key
+                for key, since in self._free_since.items()
+                if key not in self._leased
+                and now - since >= self._idle_stop_s[key[0]]
+                and Path(key[1].path).exists()
+            ]
+            for key in idle:
+                self._leased.add(key)
+                del self._free_since[key]
+        for sim, address in idle:
+            sock = Path(address.path)
+            _logger.info("asking for the idle %s backend at %s to stop", sim, address)
+            sock.with_name(sock.name + ".stop").touch()
+            deadline = time.monotonic() + self._start_timeout_s
+            while sock.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if sock.exists():
+                _logger.warning("the idle %s backend at %s did not stop", sim, address)
+            self._release(sim, address)
 
     def _give_back(self, sim: str, address: BackendAddress, *, broken: bool) -> None:
         if not broken:

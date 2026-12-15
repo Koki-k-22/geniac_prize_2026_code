@@ -130,6 +130,15 @@ def _timestamp_writer(variable: str) -> Callable[[], None] | None:
     return write
 
 
+def _idle_stop_s() -> dict[str, float]:
+    """CAPX_BACKEND_IDLE_STOP_S seconds for each simulator in CAPX_BACKEND_IDLE_STOP_SIMS."""
+    seconds = os.environ.get("CAPX_BACKEND_IDLE_STOP_S", "").strip()
+    if not seconds:
+        return {}
+    sims = os.environ.get("CAPX_BACKEND_IDLE_STOP_SIMS", "").split(",")
+    return {sim.strip(): float(seconds) for sim in sims if sim.strip()}
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s"
@@ -163,6 +172,7 @@ def main() -> None:
             os.environ.get("CAPX_BACKEND_START_TIMEOUT_S", BACKEND_START_TIMEOUT_S)
         ),
         on_demand=os.environ.get("CAPX_BACKENDS_ON_DEMAND", "") == "1",
+        idle_stop_s=_idle_stop_s(),
     )
     gateway = Gateway(
         tasks,

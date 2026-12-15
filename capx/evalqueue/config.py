@@ -138,6 +138,10 @@ class QueueLimits(BaseModel):
     job budget starts."""
     backend_startup_s: float = Field(default=600.0, gt=0)
     """For a simulator backend's or the gateway's socket to appear."""
+    backend_idle_stop_s: float | None = Field(default=None, gt=0)
+    """Stop a local simulator backend that no episode has used for this long, so a
+    submission that moves on from one simulator does not keep every backend it ever
+    used in memory. It starts again when next needed. None keeps every backend."""
     submission_storage_gb: float = Field(default=20.0, gt=0)
     """What the submission may write to ``/capx/out`` and HOME together, in GiB. Both
     are on the shared root, so a submission over it is stopped (capx/evalqueue/scratch.py)."""
